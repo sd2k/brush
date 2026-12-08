@@ -110,7 +110,7 @@ mod true_;
 mod type_;
 #[cfg(all(feature = "builtin.ulimit", unix))]
 mod ulimit;
-#[cfg(all(feature = "builtin.umask", unix))]
+#[cfg(all(feature = "builtin.umask", any(unix, target_os = "wasi")))]
 mod umask;
 #[cfg(feature = "builtin.unalias")]
 mod unalias;

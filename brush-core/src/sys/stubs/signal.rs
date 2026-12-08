@@ -2,34 +2,65 @@
 
 use crate::{error, sys, traps};
 
-/// A stub enum representing system signals on unsupported platforms.
-#[allow(unnameable_types)]
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum Signal {}
+macro_rules! signals {
+    ($($name:ident = $num:literal),* $(,)?) => {
+        /// The standard signals, numbered as on Linux. None is ever delivered on these
+        /// platforms, but scripts can still name them, as in `trap cleanup INT TERM EXIT`.
+        #[allow(unnameable_types, clippy::upper_case_acronyms)]
+        #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+        #[repr(i32)]
+        pub enum Signal {
+            $(
+                #[doc = concat!("`", stringify!($name), "`")]
+                $name = $num,
+            )*
+        }
 
-impl Signal {
-    /// Returns an iterator over all possible signals.
-    pub fn iterator() -> impl Iterator<Item = Self> {
-        std::iter::empty()
-    }
+        impl Signal {
+            /// Returns an iterator over all possible signals.
+            pub fn iterator() -> impl Iterator<Item = Self> {
+                [$(Self::$name),*].into_iter()
+            }
 
-    /// Converts the signal into its corresponding name as a `&'static str`.
-    pub const fn as_str(self) -> &'static str {
-        ""
-    }
+            /// Converts the signal into its corresponding name as a `&'static str`.
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$name => stringify!($name),)*
+                }
+            }
+        }
 
-    /// Creates a `Signal` from a string representation.
-    pub fn from_str(s: &str) -> Result<Self, error::Error> {
-        Err(error::ErrorKind::InvalidSignal(s.into()).into())
-    }
+        impl std::str::FromStr for Signal {
+            type Err = error::Error;
+
+            /// Creates a `Signal` from its name (`SIGTERM`).
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                match s {
+                    $(stringify!($name) => Ok(Self::$name),)*
+                    _ => Err(error::ErrorKind::InvalidSignal(s.into()).into()),
+                }
+            }
+        }
+
+        impl TryFrom<i32> for Signal {
+            type Error = error::Error;
+
+            fn try_from(value: i32) -> Result<Self, Self::Error> {
+                match value {
+                    $($num => Ok(Self::$name),)*
+                    _ => Err(error::ErrorKind::InvalidSignal(std::format!("{value}")).into()),
+                }
+            }
+        }
+    };
 }
 
-impl TryFrom<i32> for Signal {
-    type Error = error::Error;
-
-    fn try_from(value: i32) -> Result<Self, Self::Error> {
-        Err(error::ErrorKind::InvalidSignal(std::format!("{value}")).into())
-    }
+signals! {
+    SIGHUP = 1, SIGINT = 2, SIGQUIT = 3, SIGILL = 4, SIGTRAP = 5, SIGABRT = 6, SIGBUS = 7,
+    SIGFPE = 8, SIGKILL = 9, SIGUSR1 = 10, SIGSEGV = 11, SIGUSR2 = 12, SIGPIPE = 13,
+    SIGALRM = 14, SIGTERM = 15, SIGSTKFLT = 16, SIGCHLD = 17, SIGCONT = 18, SIGSTOP = 19,
+    SIGTSTP = 20, SIGTTIN = 21, SIGTTOU = 22, SIGURG = 23, SIGXCPU = 24, SIGXFSZ = 25,
+    SIGVTALRM = 26, SIGPROF = 27, SIGWINCH = 28, SIGIO = 29, SIGPWR = 30, SIGSYS = 31,
 }
 
 pub(crate) fn continue_process(_pid: sys::process::ProcessId) -> Result<(), error::Error> {

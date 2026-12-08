@@ -6,22 +6,23 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     /// Runs any exit steps for the shell.
     ///
     /// This currently includes invoking the `EXIT` trap handler, if any. If the handler
-    /// exits the shell, its exit status becomes the shell's last exit status.
-    pub async fn on_exit(&mut self) -> Result<(), error::Error> {
-        self.run_exit_trap().await?;
-        Ok(())
+    /// exits the shell, its exit status becomes the shell's last exit status, and is returned.
+    pub async fn on_exit(&mut self) -> Result<Option<u8>, error::Error> {
+        self.run_exit_trap(&self.default_exec_params()).await
     }
 
-    /// Invokes the `EXIT` trap handler, if any. If the handler exits the shell, returns
-    /// the status it exits with, having made it the shell's last exit status.
-    pub(crate) async fn run_exit_trap(&mut self) -> Result<Option<u8>, error::Error> {
-        if !self.traps.handles(TrapSignal::Exit) {
+    /// Invokes the `EXIT` trap handler, if any (and not one a subshell inherited). If the
+    /// handler exits the shell, returns the status it exits with, having made it the shell's
+    /// last exit status.
+    pub(crate) async fn run_exit_trap(
+        &mut self,
+        params: &ExecutionParameters,
+    ) -> Result<Option<u8>, error::Error> {
+        if self.traps.exit_handler().is_none() {
             return Ok(None);
         }
 
-        let result = self
-            .invoke_trap_handler(TrapSignal::Exit, &self.default_exec_params())
-            .await?;
+        let result = self.invoke_trap_handler(TrapSignal::Exit, params).await?;
 
         if result.is_exit() {
             let status = result.exit_code.into();
@@ -29,6 +30,19 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
             Ok(Some(status))
         } else {
             Ok(None)
+        }
+    }
+
+    /// Ends a subshell that ran in `self` with `result`: runs its own `EXIT` trap, whose
+    /// `exit` sets the subshell's status.
+    pub(crate) async fn end_subshell_exit_trap(
+        &mut self,
+        result: ExecutionResult,
+        params: &ExecutionParameters,
+    ) -> ExecutionResult {
+        match self.run_exit_trap(params).await {
+            Ok(Some(status)) => ExecutionResult::new(status),
+            _ => result,
         }
     }
 
@@ -95,10 +109,13 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     fn is_trap_inherited_in_current_scope(&self, signal: TrapSignal) -> bool {
         match signal {
             TrapSignal::Err => self.options().shell_functions_inherit_err_trap,
-            TrapSignal::Debug | TrapSignal::Return => {
+            TrapSignal::Debug => {
                 self.options()
                     .shell_functions_inherit_debug_and_return_traps
             }
+            // A function that doesn't inherit its caller's RETURN trap doesn't have it while
+            // it runs (see `invoke_shell_function`), so any it has is its own.
+            TrapSignal::Return => true,
             // EXIT and system signals are always inherited — i.e. their visibility is
             // not gated by errtrace/functrace options. (The actual trap *state* for
             // subshells is managed separately via `Shell::clone`.)

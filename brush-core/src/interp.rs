@@ -2157,9 +2157,9 @@ impl<SE: extensions::ShellExtensions> FileSubstitution<SE> {
         Ok(Self { path, reader })
     }
 
-    /// Runs any `>(list)` on its file, then removes the file.
-    async fn finish(self) {
-        if let Some((mut subshell, mut child_params, subshell_cmd)) = self.reader
+    /// Runs any `>(list)` on its file, then removes the file (on drop).
+    async fn finish(mut self) {
+        if let Some((mut subshell, mut child_params, subshell_cmd)) = self.reader.take()
             && let Ok(file) = std::fs::File::open(&self.path)
         {
             child_params
@@ -2170,7 +2170,6 @@ impl<SE: extensions::ShellExtensions> FileSubstitution<SE> {
                 .execute(&mut subshell, &child_params)
                 .await;
         }
-        let _ = std::fs::remove_file(&self.path);
     }
 
     /// Finishes `substitutions` once the command that `result` started has
@@ -2211,6 +2210,14 @@ impl<SE: extensions::ShellExtensions> FileSubstitution<SE> {
                 other
             }
         }
+    }
+}
+
+/// Removes the file, whether or not the command ran: a later redirection or
+/// expansion that fails returns before [`FileSubstitution::finish_after`].
+impl<SE: extensions::ShellExtensions> Drop for FileSubstitution<SE> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 

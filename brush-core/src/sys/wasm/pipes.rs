@@ -163,6 +163,11 @@ impl From<PipeWriter> for OpenFile {
     }
 }
 
+/// Whether a command the shell starts can open a pipe the shell holds by its
+/// `/dev/fd/N` path: these pipes are the shell's own, so they can't be. A
+/// process substitution given as an argument goes through a file instead.
+pub(crate) const PIPES_HAVE_FD_PATHS: bool = false;
+
 /// Creates a new in-memory pipe, returning its read and write ends.
 #[allow(
     clippy::unnecessary_wraps,

@@ -1203,6 +1203,7 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
 
         let mut assignments = vec![];
         let mut args: Vec<CommandArg> = vec![];
+        let mut file_substitutions = vec![];
         let mut command_takes_assignments = false;
 
         // Capture the status change count before expansion, so we can detect
@@ -1217,6 +1218,17 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
                         writeln!(params.stderr(&context.shell), "error: {e}")?;
                         return Ok(ExecutionResult::general_error().into());
                     }
+                }
+                CommandPrefixOrSuffixItem::ProcessSubstitution(kind, subshell_command)
+                    if !sys::pipes::PIPES_HAVE_FD_PATHS =>
+                {
+                    let substitution =
+                        FileSubstitution::new(&context.shell, &params, kind, subshell_command)
+                            .await?;
+                    args.push(CommandArg::String(
+                        substitution.path.to_string_lossy().into_owned(),
+                    ));
+                    file_substitutions.push(substitution);
                 }
                 CommandPrefixOrSuffixItem::ProcessSubstitution(kind, subshell_command) => {
                     let (installed_fd_num, substitution_file) = setup_process_substitution(
@@ -1343,7 +1355,8 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
                 process_group_id: context.process_group_id,
             };
 
-            match execute_command(context, params, cmd_name, &assignments, args).await {
+            let result = execute_command(context, params, cmd_name, &assignments, args).await;
+            match FileSubstitution::finish_after(file_substitutions, result).await {
                 Ok(result) => Ok(result),
                 // In a shell of its own, as an expansion error in a prefix
                 // assignment is, an error ends the stage alone.
@@ -2084,6 +2097,135 @@ fn setup_process_substitution(
     }
 
     Ok((candidate_fd_num, target_file))
+}
+
+/// A process substitution given as an argument where the commands the shell
+/// starts can't open its pipe by a `/dev/fd/N` path (see
+/// [`sys::pipes::PIPES_HAVE_FD_PATHS`]): a temporary file stands in for the
+/// pipe. For `<(list)`, `list` has already run to completion, writing the
+/// file. For `>(list)`, the file starts empty, and `list` reads it once the
+/// command it was given to has finished. Either way, the file is removed then.
+///
+/// Unlike a pipe, the file doesn't stream: `<(list)` must finish before the
+/// command starts, and `>(list)` only sees what was written once it's done.
+struct FileSubstitution<SE: extensions::ShellExtensions> {
+    /// The temporary file, passed to the command as its argument.
+    path: PathBuf,
+    /// For `>(list)`: `list`, and the shell and parameters to run it with.
+    reader: Option<(Shell<SE>, ExecutionParameters, ast::SubshellCommand)>,
+}
+
+impl<SE: extensions::ShellExtensions> FileSubstitution<SE> {
+    async fn new(
+        shell: &Shell<SE>,
+        params: &ExecutionParameters,
+        kind: &ast::ProcessSubstitutionKind,
+        subshell_cmd: &ast::SubshellCommand,
+    ) -> Result<Self, error::Error> {
+        let dir = shell
+            .env_str("TMPDIR")
+            .filter(|dir| !dir.is_empty())
+            .map_or_else(|| PathBuf::from("/tmp"), |dir| shell.absolute_path(&*dir));
+        let (path, file) = create_temp_file(&dir)?;
+
+        let mut subshell = shell.clone();
+        let mut child_params = params.clone();
+        child_params.process_group_policy = ProcessGroupPolicy::SameProcessGroup;
+
+        let reader = match kind {
+            ast::ProcessSubstitutionKind::Read => {
+                child_params
+                    .open_files
+                    .set_fd(OpenFiles::STDOUT_FD, file.into());
+                // As with a pipe, the list's status doesn't matter.
+                let _ = subshell_cmd
+                    .list
+                    .execute(&mut subshell, &child_params)
+                    .await;
+                None
+            }
+            ast::ProcessSubstitutionKind::Write => {
+                drop(file);
+                Some((subshell, child_params, subshell_cmd.to_owned()))
+            }
+        };
+        Ok(Self { path, reader })
+    }
+
+    /// Runs any `>(list)` on its file, then removes the file.
+    async fn finish(self) {
+        if let Some((mut subshell, mut child_params, subshell_cmd)) = self.reader
+            && let Ok(file) = std::fs::File::open(&self.path)
+        {
+            child_params
+                .open_files
+                .set_fd(OpenFiles::STDIN_FD, file.into());
+            let _ = subshell_cmd
+                .list
+                .execute(&mut subshell, &child_params)
+                .await;
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+
+    /// Finishes `substitutions` once the command that `result` started has
+    /// finished, without waiting for it here: a stage of a pipeline must
+    /// return while it runs.
+    async fn finish_after(
+        substitutions: Vec<Self>,
+        result: Result<ExecutionSpawnResult, error::Error>,
+    ) -> Result<ExecutionSpawnResult, error::Error> {
+        if substitutions.is_empty() {
+            return result;
+        }
+        match result {
+            Ok(
+                spawned @ (ExecutionSpawnResult::StartedProcess(_)
+                | ExecutionSpawnResult::StartedTask(_)),
+            ) => Ok(ExecutionSpawnResult::StartedProcess(
+                crate::processes::ChildProcess::from_future(async move {
+                    let waited = spawned.wait().await;
+                    for substitution in substitutions {
+                        substitution.finish().await;
+                    }
+                    match waited {
+                        Ok(ExecutionWaitResult::Completed(result)) => Ok(result),
+                        // Nothing stops a command on a platform without
+                        // fd paths for its pipes.
+                        Ok(ExecutionWaitResult::Stopped(_)) => {
+                            Err(std::io::Error::other("command stopped"))
+                        }
+                        Err(e) => Err(std::io::Error::other(e)),
+                    }
+                }),
+            )),
+            other => {
+                for substitution in substitutions {
+                    substitution.finish().await;
+                }
+                other
+            }
+        }
+    }
+}
+
+/// Creates a new, empty file in `dir`, for a [`FileSubstitution`].
+fn create_temp_file(dir: &Path) -> Result<(PathBuf, std::fs::File), error::Error> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = dir.join(format!(".brush-procsubst-{n}"));
+        // Another shell may share the directory, and count from 0 too.
+        match std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 fn setup_open_file_with_contents(contents: &str) -> Result<OpenFile, error::Error> {

@@ -8,20 +8,22 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     /// This currently includes invoking the `EXIT` trap handler, if any. If the handler
     /// exits the shell, its exit status becomes the shell's last exit status.
     pub async fn on_exit(&mut self) -> Result<(), error::Error> {
-        self.run_exit_trap().await?;
+        self.run_exit_trap(&self.default_exec_params()).await?;
         Ok(())
     }
 
-    /// Invokes the `EXIT` trap handler, if any. If the handler exits the shell, returns
-    /// the status it exits with, having made it the shell's last exit status.
-    pub(crate) async fn run_exit_trap(&mut self) -> Result<Option<u8>, error::Error> {
-        if !self.traps.handles(TrapSignal::Exit) {
+    /// Invokes the `EXIT` trap handler, if any (and not one a subshell inherited). If the
+    /// handler exits the shell, returns the status it exits with, having made it the shell's
+    /// last exit status.
+    pub(crate) async fn run_exit_trap(
+        &mut self,
+        params: &ExecutionParameters,
+    ) -> Result<Option<u8>, error::Error> {
+        if self.traps.exit_handler().is_none() {
             return Ok(None);
         }
 
-        let result = self
-            .invoke_trap_handler(TrapSignal::Exit, &self.default_exec_params())
-            .await?;
+        let result = self.invoke_trap_handler(TrapSignal::Exit, params).await?;
 
         if result.is_exit() {
             let status = result.exit_code.into();
@@ -29,6 +31,19 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
             Ok(Some(status))
         } else {
             Ok(None)
+        }
+    }
+
+    /// Ends a subshell that ran in `self` with `result`: runs its own `EXIT` trap, whose
+    /// `exit` sets the subshell's status.
+    pub(crate) async fn end_subshell_exit_trap(
+        &mut self,
+        result: ExecutionResult,
+        params: &ExecutionParameters,
+    ) -> ExecutionResult {
+        match self.run_exit_trap(params).await {
+            Ok(Some(status)) => ExecutionResult::new(status),
+            _ => result,
         }
     }
 

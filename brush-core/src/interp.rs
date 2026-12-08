@@ -289,7 +289,8 @@ fn spawn_compound_in_subshell<SE: extensions::ShellExtensions>(
     let spawner = shell.task_spawner().clone();
     spawner.spawn_blocking(async move {
         let result = compound.execute(&mut shell, &params).await;
-        Ok(shell.end_subshell(result, || params.try_stderr(&shell)))
+        let result = shell.end_subshell(result, || params.try_stderr(&shell));
+        Ok(shell.end_subshell_exit_trap(result, &params).await)
     })
 }
 
@@ -316,7 +317,10 @@ fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
         let result = cloned_ao_list
             .execute(&mut cloned_shell, &cloned_params)
             .await;
-        Ok(cloned_shell.end_subshell(result, || cloned_params.try_stderr(&cloned_shell)))
+        let result = cloned_shell.end_subshell(result, || cloned_params.try_stderr(&cloned_shell));
+        Ok(cloned_shell
+            .end_subshell_exit_trap(result, &cloned_params)
+            .await)
     });
 
     shell.jobs_mut().add_as_current(jobs::Job::new(
@@ -730,7 +734,8 @@ impl Execute for ast::CompoundCommand {
                 // Handle errors within the subshell context to prevent fatal errors
                 // from propagating to the parent shell.
                 let result = list.execute(&mut subshell, params).await;
-                Ok(shell.end_subshell(result, || Some(params.stderr(shell))))
+                let result = shell.end_subshell(result, || Some(params.stderr(shell)));
+                Ok(subshell.end_subshell_exit_trap(result, params).await)
             }
             Self::ForClause(f) => f.execute(shell, params).await,
             Self::CaseClause(c) => c.execute(shell, params).await,

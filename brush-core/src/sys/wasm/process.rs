@@ -4,6 +4,13 @@ use crate::processes::{ChildProcess, LaunchRequest};
 
 pub(crate) type ProcessId = i32;
 
+/// The shell's own process ID, for `$$` and `BASHPID`. There are no
+/// processes here (`std::process::id` panics), so it's a fixed 1: the
+/// shell is the first and only process in its sandbox.
+pub(crate) const fn current_id() -> u32 {
+    1
+}
+
 /// Starts a process; not supported on this platform.
 ///
 /// # Arguments

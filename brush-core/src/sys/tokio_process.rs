@@ -13,6 +13,11 @@ use crate::{
 
 pub(crate) type ProcessId = i32;
 
+/// The shell's own process ID, for `$$` and `BASHPID`.
+pub(crate) fn current_id() -> u32 {
+    std::process::id()
+}
+
 /// Starts a native child process.
 ///
 /// # Arguments
